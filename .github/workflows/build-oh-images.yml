@@ -1,0 +1,78 @@
+name: build-oh-images
+
+# Build OpenHands sandbox images for SWE-bench tasks and push them to Aliyun ACR (Guangzhou),
+# so the H800 container can pull them fast. Run manually from the Actions tab.
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "SWE-bench images, comma-separated (empty = all of tasks_all.txt)"
+        required: false
+        default: ""
+
+env:
+  ACR_REGISTRY: crpi-7jd7v477haxs1en9.cn-guangzhou.personal.cr.aliyuncs.com
+  ACR_NS: sweimg-lys
+  SDK_COMMIT: b0789c73151a967fdd4a10f8383d2c0bc7109563
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        run: python3 scripts/plan.py "${{ inputs.tasks }}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Checkout OpenHands SDK (same commit as the lab PC)
+        uses: actions/checkout@v4
+        with:
+          repository: OpenHands/software-agent-sdk
+          ref: ${{ env.SDK_COMMIT }}
+          path: sdk
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and the SDK
+        working-directory: sdk
+        run: |
+          pip install uv
+          uv sync --all-packages
+
+      - name: Log in to Aliyun ACR
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: echo "$ACR_PASSWORD" | docker login --username "$ACR_USERNAME" --password-stdin "$ACR_REGISTRY"
+
+      - name: Build and push
+        working-directory: sdk
+        run: uv run python ../scripts/build_one.py "${{ matrix.chunk }}"
+
+      - name: Upload mapping
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mapping-${{ strategy.job-index }}
+          path: mapping.csv
+          if-no-files-found: warn
